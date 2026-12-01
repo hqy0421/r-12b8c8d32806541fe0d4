@@ -2,11 +2,12 @@ use crate::clock::ClockEvidence;
 use crate::correlate::TimestampSample;
 use crate::elect::{ElectionDecision, ElectionReason};
 use crate::error::{Error, Result};
+use crate::recovery::RecoveryRecord;
 use crate::servo::{AdjustmentKind, Estimate, ServoDecision};
-use crate::types::{ClockDomain, ExchangeKey, LockState, SampleDisposition, SourceId, Timestamp};
+use crate::types::{CaptureRef, ClockDomain, Continuity, ExchangeKey, LockState, RecoveryProvenance, SampleDisposition, SourceId, Timestamp};
 use crate::wire::crc32;
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Seek, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const FILE_MAGIC: [u8; 8] = *b"PCCAP\0\0\0";
@@ -19,6 +20,7 @@ pub enum TraceVersion { V1, V2 }
 
 impl TraceVersion {
     fn as_u16(self) -> u16 { match self { Self::V1 => 1, Self::V2 => 2 } }
+    pub fn code(self) -> u16 { self.as_u16() }
     fn from_u16(value: u16) -> Result<Self> {
         match value { 1 => Ok(Self::V1), 2 => Ok(Self::V2), other => Err(Error::UnsupportedVersion(other)) }
     }
@@ -32,6 +34,7 @@ pub enum TraceEvent {
     Estimate(Estimate),
     Clock(ClockEvidence),
     Marker { code: u16, at_ns: i64, detail: String },
+    Recovery(RecoveryRecord),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -53,6 +56,7 @@ pub struct TraceWriter {
     version: TraceVersion,
     writer: BufWriter<File>,
     next_sequence: u64,
+    last_record_offset: Option<u64>,
 }
 
 impl TraceWriter {
@@ -64,7 +68,28 @@ impl TraceWriter {
         file.write_all(&0u16.to_be_bytes())?;
         file.write_all(&0u32.to_be_bytes())?;
         file.sync_all()?;
-        Ok(Self { path, version, writer: BufWriter::new(file), next_sequence: 0 })
+        Ok(Self { path, version, writer: BufWriter::new(file), next_sequence: 0, last_record_offset: None })
+    }
+
+    /// Open an existing capture for appended records. A partial tail left by a
+    /// crashed writer is truncated first (never a complete checksum failure);
+    /// all existing records are validated and the sequence counter continues.
+    pub fn open_append(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        repair_truncated(&path)?;
+        let reader = TraceReader::open(&path)?;
+        let version = reader.version();
+        let records = reader.read_all()?;
+        let next_sequence = records.len() as u64;
+        let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
+        file.seek(SeekFrom::End(0))?;
+        Ok(Self {
+            path,
+            version,
+            writer: BufWriter::new(file),
+            next_sequence,
+            last_record_offset: records.last().map(|record| record.offset),
+        })
     }
 
     pub fn append(&mut self, event: &TraceEvent) -> Result<u64> {
@@ -77,6 +102,7 @@ impl TraceWriter {
         self.writer.write_all(&payload)?;
         self.writer.write_all(&checksum.to_be_bytes())?;
         self.next_sequence = self.next_sequence.saturating_add(1);
+        self.last_record_offset = Some(offset);
         Ok(offset)
     }
 
@@ -87,6 +113,16 @@ impl TraceWriter {
     }
 
     pub fn path(&self) -> &Path { &self.path }
+
+    pub fn version(&self) -> TraceVersion { self.version }
+
+    /// Sequence number that the next appended record will use.
+    pub fn next_sequence(&self) -> u64 { self.next_sequence }
+
+    /// `(byte offset, sequence)` of the most recently appended record, if any.
+    pub fn last_record_coordinates(&self) -> Option<(u64, u64)> {
+        self.last_record_offset.map(|offset| (offset, self.next_sequence.saturating_sub(1)))
+    }
 }
 
 pub struct TraceReader {
@@ -241,6 +277,7 @@ fn encode_event(event: &TraceEvent, version: TraceVersion) -> Result<Vec<u8>> {
             out.extend_from_slice(&evidence.source.0);
             out.extend_from_slice(&evidence.election_epoch.to_be_bytes());
             out.push(evidence.state.as_u8());
+            if let Some(provenance) = &evidence.provenance { put_provenance(&mut out, provenance); }
         }
         TraceEvent::Marker { code, at_ns, detail } => {
             out.push(6);
@@ -251,8 +288,45 @@ fn encode_event(event: &TraceEvent, version: TraceVersion) -> Result<Vec<u8>> {
             out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
             out.extend_from_slice(bytes);
         }
+        TraceEvent::Recovery(record) => {
+            if version == TraceVersion::V1 { return Err(Error::InvalidData("v1 cannot store recovery records".into())); }
+            out.push(7);
+            out.extend_from_slice(&record.encode_body());
+        }
     }
     Ok(out)
+}
+
+fn put_capture_ref(out: &mut Vec<u8>, capture: &CaptureRef) {
+    out.extend_from_slice(&capture.trace_version.to_be_bytes());
+    out.extend_from_slice(&capture.record_offset.to_be_bytes());
+    out.extend_from_slice(&capture.record_sequence.to_be_bytes());
+    put_optional_string(out, capture.trace_path.as_deref());
+}
+
+fn put_optional_string(out: &mut Vec<u8>, value: Option<&str>) {
+    match value {
+        Some(text) => {
+            out.push(1);
+            let bytes = text.as_bytes();
+            let len = bytes.len().min(u16::MAX as usize) as u16;
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(&bytes[..len as usize]);
+        }
+        None => out.push(0),
+    }
+}
+
+fn put_provenance(out: &mut Vec<u8>, provenance: &RecoveryProvenance) {
+    out.push(1); // provenance block present
+    out.extend_from_slice(&provenance.origin_revision.to_be_bytes());
+    out.extend_from_slice(&provenance.origin_source.0);
+    out.extend_from_slice(&provenance.origin_epoch.to_be_bytes());
+    out.push(provenance.continuity.kind());
+    let (_, reason, gap) = provenance.continuity.encode();
+    out.push(reason);
+    out.extend_from_slice(&gap.to_be_bytes());
+    put_capture_ref(out, &provenance.capture);
 }
 
 fn decode_event(input: &[u8], version: TraceVersion) -> Result<TraceEvent> {
@@ -292,9 +366,14 @@ fn decode_event(input: &[u8], version: TraceVersion) -> Result<TraceEvent> {
         4 => Ok(TraceEvent::Estimate(cursor.estimate()?)),
         5 => {
             let domain = ClockDomain::from_u8(cursor.u8()?).ok_or_else(|| Error::InvalidData("clock domain".into()))?;
-            Ok(TraceEvent::Clock(ClockEvidence { raw: Timestamp::new(domain, cursor.i64()?), corrected_ns: cursor.i64()?,
+            let mut evidence = ClockEvidence { raw: Timestamp::new(domain, cursor.i64()?), corrected_ns: cursor.i64()?,
                 error_bound_ns: cursor.u64()?, estimate_revision: cursor.u64()?, source: SourceId(cursor.array::<8>()?),
-                election_epoch: cursor.u64()?, state: LockState::from_u8(cursor.u8()?).ok_or_else(|| Error::InvalidData("lock state".into()))? }))
+                election_epoch: cursor.u64()?, state: LockState::from_u8(cursor.u8()?).ok_or_else(|| Error::InvalidData("lock state".into()))?,
+                provenance: None };
+            if cursor.remaining() > 0 {
+                evidence.provenance = Some(cursor.provenance()?);
+            }
+            Ok(TraceEvent::Clock(evidence))
         }
         6 => {
             let code = cursor.u16()?;
@@ -303,6 +382,7 @@ fn decode_event(input: &[u8], version: TraceVersion) -> Result<TraceEvent> {
             let detail = String::from_utf8(cursor.bytes(length)?.to_vec()).map_err(|_| Error::InvalidData("marker utf8".into()))?;
             Ok(TraceEvent::Marker { code, at_ns, detail })
         }
+        7 => Ok(TraceEvent::Recovery(RecoveryRecord::decode_body(&input[1..])?)),
         _ => Err(Error::InvalidData(format!("unknown trace event {kind}"))),
     }
 }
@@ -329,6 +409,7 @@ struct Cursor<'a> { input: &'a [u8], position: usize }
 
 impl<'a> Cursor<'a> {
     fn new(input: &'a [u8]) -> Self { Self { input, position: 0 } }
+    fn remaining(&self) -> usize { self.input.len() - self.position }
     fn bytes(&mut self, length: usize) -> Result<&'a [u8]> {
         let end = self.position.checked_add(length).ok_or_else(|| Error::InvalidData("cursor overflow".into()))?;
         if end > self.input.len() { return Err(Error::InvalidData("short event payload".into())); }
@@ -340,6 +421,37 @@ impl<'a> Cursor<'a> {
     fn u64(&mut self) -> Result<u64> { Ok(u64::from_be_bytes(self.array()?)) }
     fn i64(&mut self) -> Result<i64> { Ok(i64::from_be_bytes(self.array()?)) }
     fn optional_source(&mut self) -> Result<Option<SourceId>> { Ok(if self.u8()? == 0 { None } else { Some(SourceId(self.array()?)) }) }
+    fn optional_string(&mut self) -> Result<Option<String>> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => {
+                let length = self.u16()? as usize;
+                Ok(Some(String::from_utf8(self.bytes(length)?.to_vec()).map_err(|_| Error::InvalidData("string utf8".into()))?))
+            }
+            other => Err(Error::InvalidData(format!("optional string tag {other}"))),
+        }
+    }
+    fn capture_ref(&mut self) -> Result<CaptureRef> {
+        Ok(CaptureRef {
+            trace_version: self.u16()?,
+            record_offset: self.u64()?,
+            record_sequence: self.u64()?,
+            trace_path: self.optional_string()?,
+        })
+    }
+    fn provenance(&mut self) -> Result<RecoveryProvenance> {
+        if self.u8()? != 1 { return Err(Error::InvalidData("provenance block tag".into())); }
+        let origin_revision = self.u64()?;
+        let origin_source = SourceId(self.array::<8>()?);
+        let origin_epoch = self.u64()?;
+        let kind = self.u8()?;
+        let reason = self.u8()?;
+        let gap = self.u64()?;
+        let continuity = Continuity::decode(kind, reason, gap)
+            .ok_or_else(|| Error::InvalidData("provenance continuity".into()))?;
+        let capture = self.capture_ref()?;
+        Ok(RecoveryProvenance { origin_revision, origin_source, origin_epoch, capture, continuity })
+    }
     fn estimate(&mut self) -> Result<Estimate> {
         let revision = self.u64()?;
         let source = SourceId(self.array()?);

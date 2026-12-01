@@ -1,10 +1,11 @@
-use phasecompass::lab::{run_scenario, write_v1_sample};
+use phasecompass::lab::{run_restart_holdover, run_scenario, write_v1_sample};
+use phasecompass::recovery::RecoveryStore;
 use phasecompass::trace::{inspect, migrate_v1_to_v2, TraceReader};
 use phasecompass::SourceId;
 use std::path::PathBuf;
 
 fn usage() {
-    eprintln!("usage:\n  phasecompass-lab <baseline|delay-step|source-failover|sequence-wrap> [--trace FILE]\n  phasecompass-lab make-v1 FILE\n  phasecompass-lab inspect FILE\n  phasecompass-lab replay FILE\n  phasecompass-lab migrate-v1 INPUT OUTPUT SOURCE_HEX EPOCH");
+    eprintln!("usage:\n  phasecompass-lab <baseline|delay-step|source-failover|sequence-wrap|restart-holdover> [--trace FILE] [--state FILE] [--break-domain]\n  phasecompass-lab make-v1 FILE\n  phasecompass-lab inspect FILE\n  phasecompass-lab inspect-state FILE\n  phasecompass-lab replay FILE\n  phasecompass-lab migrate-v1 INPUT OUTPUT SOURCE_HEX EPOCH");
 }
 
 fn main() {
@@ -15,12 +16,23 @@ fn run() -> phasecompass::Result<()> {
     let mut args = std::env::args().skip(1);
     let Some(command) = args.next() else { usage(); std::process::exit(2) };
     match command.as_str() {
-        "baseline" | "delay-step" | "source-failover" | "sequence-wrap" => {
+        "baseline" | "delay-step" | "source-failover" | "sequence-wrap" | "restart-holdover" => {
             let mut trace = None;
+            let mut state = None;
+            let mut break_domain = false;
             while let Some(arg) = args.next() {
-                if arg == "--trace" { trace = args.next().map(PathBuf::from); } else { usage(); std::process::exit(2); }
+                match arg.as_str() {
+                    "--trace" => trace = args.next().map(PathBuf::from),
+                    "--state" => state = args.next().map(PathBuf::from),
+                    "--break-domain" => break_domain = true,
+                    _ => { usage(); std::process::exit(2); }
+                }
             }
-            let report = run_scenario(&command, trace.as_deref())?;
+            let report = if command == "restart-holdover" {
+                run_restart_holdover(trace.as_deref(), state.as_deref(), break_domain)?
+            } else {
+                run_scenario(&command, trace.as_deref())?
+            };
             print!("{}", report.render());
         }
         "make-v1" => {
@@ -31,6 +43,11 @@ fn run() -> phasecompass::Result<()> {
             let path = PathBuf::from(args.next().unwrap_or_else(|| { usage(); std::process::exit(2) }));
             let report = inspect(&path)?;
             println!("valid_records={} valid_bytes={} truncated_at={:?} checksum_error_at={:?}", report.valid_records, report.valid_bytes, report.truncated_at, report.checksum_error_at);
+        }
+        "inspect-state" => {
+            let path = PathBuf::from(args.next().unwrap_or_else(|| { usage(); std::process::exit(2) }));
+            let snapshot = RecoveryStore::load(&path)?;
+            println!("{}", snapshot.render_summary());
         }
         "replay" => {
             let path = PathBuf::from(args.next().unwrap_or_else(|| { usage(); std::process::exit(2) }));

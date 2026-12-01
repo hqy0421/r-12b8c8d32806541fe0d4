@@ -1,6 +1,6 @@
 use crate::error::{Error, Result};
 use crate::servo::{AdjustmentKind, Estimate};
-use crate::types::{ClockDomain, LockState, SourceId, Timestamp};
+use crate::types::{ClockDomain, LockState, RecoveryProvenance, SourceId, Timestamp};
 
 #[derive(Clone, Debug)]
 pub struct ClockConfig {
@@ -13,7 +13,7 @@ impl Default for ClockConfig {
     fn default() -> Self { Self { max_slew_ppb: 500_000, max_step_ns: 10_000_000_000, free_run_error_ppb: 100_000 } }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClockEvidence {
     pub raw: Timestamp,
     pub corrected_ns: i64,
@@ -22,6 +22,9 @@ pub struct ClockEvidence {
     pub source: SourceId,
     pub election_epoch: u64,
     pub state: LockState,
+    /// Recovery lineage for readings produced after a restart recovery;
+    /// `None` for a clock that has never been restored from durable state.
+    pub provenance: Option<RecoveryProvenance>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -38,11 +41,30 @@ pub struct DisciplinedClock {
     domain: ClockDomain,
     anchor: Option<Anchor>,
     last_output_ns: i64,
+    provenance: Option<RecoveryProvenance>,
 }
 
 impl DisciplinedClock {
     pub fn new(domain: ClockDomain, config: ClockConfig) -> Self {
-        Self { config, domain, anchor: None, last_output_ns: i64::MIN }
+        Self { config, domain, anchor: None, last_output_ns: i64::MIN, provenance: None }
+    }
+
+    pub fn domain(&self) -> ClockDomain { self.domain }
+
+    /// Provenance attached to every reading after a recovery; normal
+    /// publications from newly elected sources keep the lineage alive.
+    pub fn attach_provenance(&mut self, provenance: RecoveryProvenance) {
+        self.provenance = Some(provenance);
+    }
+
+    /// Advance a calibrated reading by `elapsed_ns` using the calibrated
+    /// frequency (`frequency_ppb`). This is the single correction formula
+    /// shared by live reads and restart recovery.
+    pub fn advance_corrected(corrected_ns: i64, elapsed_ns: i64, frequency_ppb: i64) -> i64 {
+        let elapsed = elapsed_ns.max(0);
+        let frequency_delta = ((elapsed as i128 * frequency_ppb as i128) / 1_000_000_000)
+            .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        corrected_ns.saturating_add(elapsed).saturating_sub(frequency_delta)
     }
 
     pub fn publish(&mut self, estimate: Estimate, raw_now: Timestamp) -> Result<()> {
@@ -80,6 +102,7 @@ impl DisciplinedClock {
             source: anchor.estimate.source,
             election_epoch: anchor.estimate.election_epoch,
             state: anchor.estimate.state,
+            provenance: self.provenance.clone(),
         })
     }
 
@@ -95,15 +118,14 @@ impl DisciplinedClock {
             published_at_ns: raw_now.nanos,
         });
         self.last_output_ns = evidence.corrected_ns;
+        if let Some(provenance) = evidence.provenance { self.provenance = Some(provenance); }
         Ok(())
     }
 }
 
 fn corrected_at(anchor: Anchor, raw_ns: i64) -> i64 {
     let elapsed = raw_ns.saturating_sub(anchor.raw_ns);
-    let frequency_delta = ((elapsed as i128 * anchor.frequency_ppb as i128) / 1_000_000_000)
-        .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
-    anchor.corrected_ns.saturating_add(elapsed).saturating_sub(frequency_delta)
+    DisciplinedClock::advance_corrected(anchor.corrected_ns, elapsed, anchor.frequency_ppb)
 }
 
 #[cfg(test)]

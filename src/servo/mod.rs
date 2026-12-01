@@ -64,18 +64,47 @@ pub struct Servo {
     latest: Option<Estimate>,
     last_good_time_ns: Option<i64>,
     rejected: u64,
+    /// Set after a restart restore: the restored source binding is a
+    /// holdover placeholder, not a freshly elected one. Samples are rejected
+    /// until [`Servo::select_source`] re-binds the election.
+    recovery_pending: bool,
 }
 
 impl Servo {
     pub fn new(config: ServoConfig) -> Self {
         Self {
             config, source: None, epoch: 0, state: LockState::FreeRun, samples: VecDeque::new(),
-            revision: 0, latest: None, last_good_time_ns: None, rejected: 0,
+            revision: 0, latest: None, last_good_time_ns: None, rejected: 0, recovery_pending: false,
         }
     }
 
+    /// Restore durable recovery state after a process restart.
+    ///
+    /// The revision counter continues from the persisted last estimate
+    /// revision so post-recovery revisions stay ordered across the restart.
+    /// The restored binding is marked pending: the new process must re-run
+    /// election before samples from any source (including the old one) are
+    /// accepted toward Locked.
+    pub fn restore_recovery(&mut self, estimate: Estimate, last_good_ns: i64) {
+        self.source = Some(estimate.source);
+        self.epoch = estimate.election_epoch;
+        self.state = estimate.state;
+        self.samples.clear();
+        self.revision = estimate.revision;
+        self.latest = Some(estimate);
+        self.last_good_time_ns = Some(last_good_ns);
+        self.recovery_pending = true;
+    }
+
+    pub fn recovery_pending(&self) -> bool { self.recovery_pending }
+
+    pub fn last_good_time_ns(&self) -> Option<i64> { self.last_good_time_ns }
+
     pub fn select_source(&mut self, source: Option<SourceId>, epoch: u64, now_ns: i64) -> Option<Estimate> {
-        if self.source == source && self.epoch == epoch { return self.latest; }
+        // A restored binding must be re-acquired even when the elected source
+        // and epoch numbers coincide with the checkpoint.
+        if !self.recovery_pending && self.source == source && self.epoch == epoch { return self.latest; }
+        self.recovery_pending = false;
         self.source = source;
         self.epoch = epoch;
         self.samples.clear();
@@ -99,6 +128,10 @@ impl Servo {
     }
 
     pub fn ingest(&mut self, sample: TimestampSample) -> ServoDecision {
+        if self.recovery_pending {
+            self.rejected = self.rejected.saturating_add(1);
+            return ServoDecision { disposition: SampleDisposition::StaleEpoch, estimate: None, delay_median_ns: 0, delay_mad_ns: 0 };
+        }
         if self.source != Some(sample.key.source) || self.epoch != sample.key.epoch {
             self.rejected = self.rejected.saturating_add(1);
             return ServoDecision { disposition: SampleDisposition::StaleEpoch, estimate: None, delay_median_ns: 0, delay_mad_ns: 0 };
@@ -244,5 +277,32 @@ mod tests {
         let a = servo.tick(2_000_000_000, 1_000_000_000).unwrap();
         let b = servo.tick(4_000_000_000, 1_000_000_000).unwrap();
         assert!(b.error_bound_ns >= a.error_bound_ns);
+    }
+
+    #[test]
+    fn restored_binding_rejects_old_samples_until_re_election() {
+        let mut servo = Servo::new(ServoConfig { minimum_lock_samples: 2, ..ServoConfig::default() });
+        let restored = Estimate {
+            revision: 8, source: SourceId::from_u64(1), election_epoch: 1, offset_ns: 10,
+            mean_path_delay_ns: 100, frequency_ppb: 0, error_bound_ns: 1_000,
+            state: LockState::Holdover, adjustment: AdjustmentKind::None, sample_time_ns: 9_000_000_000,
+        };
+        servo.restore_recovery(restored, 6_000_000_000);
+        assert!(servo.recovery_pending());
+        // A late sample from the restored old source cannot re-acquire Locked
+        // through the checkpoint alone.
+        let decision = servo.ingest(sample(900, 10, 100, 6_500_000_000));
+        assert_eq!(decision.disposition, SampleDisposition::StaleEpoch);
+        assert!(decision.estimate.is_none());
+        assert_eq!(servo.state(), LockState::Holdover);
+        // Fresh election re-binds the same identity and clears the barrier.
+        servo.select_source(Some(SourceId::from_u64(1)), 1, 14_000_000_000);
+        assert!(!servo.recovery_pending());
+        let first = servo.ingest(sample(30, 10, 100, 16_000_000_000));
+        assert_eq!(first.disposition, SampleDisposition::Accepted);
+        let second = servo.ingest(sample(31, 11, 100, 17_000_000_000));
+        assert_eq!(second.estimate.unwrap().state, LockState::Locked);
+        // Revision numbering continues from the persisted revision.
+        assert_eq!(second.estimate.unwrap().revision, 10);
     }
 }
